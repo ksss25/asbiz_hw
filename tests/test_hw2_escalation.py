@@ -83,3 +83,24 @@ def test_batch_decides_human_by_rules():
     llm = FakeLLM([draft(needs_human=False)])
     out = asyncio.run(atriage_many(llm, [SOURCE]))
     assert out[0].needs_human is True
+
+
+@pytest.mark.parametrize("changes, expected", [
+    ({"refund": 5000}, False),
+    ({"refund": 5001}, True),
+    ({"duplicate": 15000}, False),
+    ({"duplicate": 15001}, True),
+    ({"fraud": True}, True),
+    ({"threat": True}, True),
+    ({"asks_human": True}, True),
+    ({"tariff_pro": True}, True),
+    ({"merchant_down": True}, True),
+    ({"key_leak": True}, True),
+])
+def test_escalation_thresholds_and_independent_signals(changes, expected):
+    assert needs_human(Signals(**{**NONE, **changes})) is expected
+
+
+def test_draft_rejects_invented_quote():
+    with pytest.raises(ValidationError):
+        Draft.model_validate({**GOOD, "quote": "невозможно войти"}, context={"source": SOURCE})
