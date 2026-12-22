@@ -16,7 +16,7 @@ import asyncio
 import datetime
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .config import RUNS
 from .data import CATEGORIES, tickets
@@ -52,12 +52,21 @@ class Candidate:
     system: str
     body: Dict[str, Any] = field(default_factory=dict)  # добавка к запросу
     max_tokens: int = 16
+    examples: List[Tuple[str, str]] = field(default_factory=list)
 
 
 CANDIDATES = [
     Candidate("короткая постановка", SHORT),
     Candidate("постановка с правилами", DETAILED),
     Candidate("правила + рассуждение", DETAILED, body=THINKING, max_tokens=2048),
+    Candidate(
+        "правила + примеры",
+        DETAILED,
+        examples=[
+            ("Продали товар через ваш сервис, когда выручка будет на расчётном счёте?", "тарифы"),
+            ("Покупатель хочет вернуть деньги через банк, продавец отказался. Как оспорить оплату?", "возвраты"),
+        ],
+    ),
 ]
 
 
@@ -76,10 +85,14 @@ class Row:
 
 def prompt(cand: Candidate, row: Dict[str, Any]) -> List[Dict[str, str]]:
     """Постановка кандидата и текст обращения"""
-    return [
-        {"role": "system", "content": cand.system},
-        {"role": "user", "content": row["text"]},
-    ]
+    messages = [{"role": "system", "content": cand.system}]
+    for text, category in cand.examples:
+        messages.extend([
+            {"role": "user", "content": text},
+            {"role": "assistant", "content": category},
+        ])
+    messages.append({"role": "user", "content": row["text"]})
+    return messages
 
 
 def parse_category(text: str) -> Optional[str]:
@@ -143,17 +156,26 @@ def summarize(
     per = lambda value: value / max(1, len(done))
     latencies = [r.latency_s for r in done]
     ttfts = [r.ttft_s for r in done if r.ttft_s is not None]
+    accuracy = sum(r.ok for r in rows) / max(1, len(rows))
+    monthly_calls = flow_per_day * 30
+    model_cost = per(total.cost) * monthly_calls
+    error_cost = (1 - accuracy) * monthly_calls * 2 * 10
     return {
         "кандидат": name,
-        "точность": sum(r.ok for r in rows) / max(1, len(rows)),
+        "точность": accuracy,
         "p50, с": percentile(latencies, 0.5),
         "p95, с": percentile(latencies, 0.95),
         "первый токен p50, с": percentile(ttfts, 0.5),
+        "входных на обращение": per(
+            total.input_tokens + total.cache_read_tokens + total.cache_write_tokens
+        ),
         "токенов на обращение": per(total.total_tokens),
         "взвешенных на обращение": per(total.weighted),
         "цена за 1000, у.е.": 1000 * per(total.cost),
         "взвешенных в месяц, млн": per(total.weighted) * flow_per_day * 30 / 1e6,
-        "цена в месяц, у.е.": per(total.cost) * flow_per_day * 30,
+        "цена в месяц, у.е.": model_cost,
+        "ошибки в месяц, у.е.": error_cost,
+        "итого в месяц, у.е.": model_cost + error_cost,
         "обрезано": sum(r.truncated for r in done),
         "сбоев": len(rows) - len(done),
     }
